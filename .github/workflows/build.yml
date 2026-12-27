@@ -1,0 +1,122 @@
+# Obtainium Thor, distributed under GPL-3.0. See LICENSE.txt in the source archive.
+name: Obtainium Thor
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Fetch Obtainium 1.7.6
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: ImranR98/Obtainium
+          ref: 9f0bb2c82a4d91361f5c2f709a3f730cd9d39629
+          persist-credentials: false
+      - name: Apply the Thor controller patch and check both themes
+        shell: python
+        run: |
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+
+          def edit(file, old, new, expected=1):
+              p = Path(file)
+              value = p.read_text()
+              assert value.count(old) == expected, file
+              notice = 'Modified 2026-12-26 for Obtainium Thor'
+              if p.suffix == '.xml':
+                  index = value.index('?>') + 2 if value.startswith('<?xml') else 0
+                  value = value[:index] + '\n<!-- ' + notice + ' -->\n' + value[index:]
+              else:
+                  value = '// ' + notice + '\n' + value
+              p.write_text(value.replace(old, new))
+
+          src = Path('android/app/src/main')
+          for folder in ['values','values-night']:
+              f = src / 'res' / folder / 'styles.xml'
+              bg = '<item name="android:windowBackground">'
+              edit(f, bg, '<item name="android:defaultFocusHighlightEnabled">false</item>\n        ' + bg, 2)
+              for theme in ['LaunchTheme','NormalTheme']:
+                  assert ET.parse(f).find(f"style[@name='{theme}']/item[@name='android:defaultFocusHighlightEnabled']").text == 'false'
+
+          activity = src / 'kotlin/dev/imranr/obtainium/MainActivity.kt'
+          call = 'super.onCreate(savedInstanceState)'
+          edit(activity, call, call + """
+                  // Suppress the full-view outline, keeping keyboard and controller focus.
+                  findViewById<android.view.View>(FlutterActivity.FLUTTER_VIEW_ID)
+                      ?.setDefaultFocusHighlightEnabled(false)""")
+          edit(src / 'AndroidManifest.xml', 'android:label="@string/label"', 'android:label="Obtainium Thor"')
+          edit('android/app/build.gradle.kts', 'applicationId = "dev.imranr.obtainium"', 'applicationId = "dev.imranr.obtainium.thor"')
+          edit('lib/main.dart', 'if (!isFdroidBuild) {', 'const standalone = bool.fromEnvironment("THOR_STANDALONE", defaultValue: true);\n      if (!isFdroidBuild && !standalone) {')
+      - name: Package the modified source and license
+        run: |
+          git diff --check
+          mkdir -p "$RUNNER_TEMP/out"
+          git diff --stat
+          git diff > "$RUNNER_TEMP/out/Obtainium-Thor-1.7.6.patch"
+          git add -u
+          git archive --prefix=Obtainium-Thor-1.7.6/ -o "$RUNNER_TEMP/out/Obtainium-Thor-1.7.6-source.tar.gz" "$(git write-tree)"
+          cp LICENSE.txt "$RUNNER_TEMP/out/"
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Compile the normal Android flavor for ARM64
+        run: |
+          flutter config --no-analytics
+          flutter config --jdk-dir="$JAVA_HOME"
+          flutter --version | tee "$RUNNER_TEMP/out/flutter-version.txt"
+          flutter pub get
+          flutter build apk --release --flavor normal --target-platform android-arm64 --no-pub
+          cp build/app/outputs/flutter-apk/app-normal-release.apk "$RUNNER_TEMP/out/compiled.apk"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: android
+          path: ${{ runner.temp }}/out/
+          retention-days: 1
+          if-no-files-found: error
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: android
+      - name: Sign the standalone build and verify its identity and contents
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          export PASS="$(openssl rand -hex 24)"
+          KEY="$RUNNER_TEMP/thor.p12"
+          trap 'rm -f "$KEY"' EXIT
+          keytool -genkeypair -alias thor -keyalg RSA -keysize 3072 -validity 10000 -keystore "$KEY" -storepass:env PASS -dname 'CN=Obtainium Thor' -noprompt
+          APK=Obtainium-Thor-1.7.6-arm64-v8a.apk
+          "$BT/apksigner" sign --ks "$KEY" --ks-pass env:PASS --out "$APK" compiled.apk
+          "$BT/apksigner" verify --verbose --print-certs "$APK"
+          "$BT/aapt" dump badging "$APK" > badging.txt
+          grep -F "package: name='dev.imranr.obtainium.thor'" badging.txt
+          grep -F "application-label:'Obtainium Thor'" badging.txt
+          grep -F "versionName='1.7.6'" badging.txt
+          unzip -tq "$APK"
+          unzip -Z1 "$APK" | grep -Fx 'lib/arm64-v8a/libapp.so'
+          tar -xOf Obtainium-Thor-1.7.6-source.tar.gz Obtainium-Thor-1.7.6/LICENSE.txt | cmp - LICENSE.txt
+          sha256sum "$APK" *.patch *.tar.gz | tee SHA256SUMS
+      - name: Publish the verified APK and corresponding source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1.7.6 Obtainium-Thor-1.7.6-arm64-v8a.apk SHA256SUMS LICENSE.txt *.patch *.tar.gz flutter-version.txt \
+            --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" \
+            --title 'Obtainium Thor 1.7.6' \
+            --notes 'Unofficial ARM64 test build based on ImranR98/Obtainium v1.7.6. Disables the Android focus outline around the Flutter view. Installs alongside the official app with a separate list and skips automatic self-registration. Hardware testing is pending. This release uses a one-time signing key. Future builds require a reinstall. The modified app source is in Obtainium-Thor-1.7.6-source.tar.gz under GPLv3. The build workflow is in this repository.'
