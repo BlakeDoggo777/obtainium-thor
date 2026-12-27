@@ -74,9 +74,14 @@ jobs:
           flutter config --no-analytics
           flutter config --jdk-dir="$JAVA_HOME"
           flutter --version | tee "$RUNNER_TEMP/out/flutter-version.txt"
-          flutter pub get
-          flutter build apk --release --flavor normal --target-platform android-arm64 --no-pub
-          cp build/app/outputs/flutter-apk/app-normal-release.apk "$RUNNER_TEMP/out/compiled.apk"
+          # Omit the integration test harness from the temporary release build.
+          # The published source retains its test dependency for developers.
+          sed -i '/^  integration_test:$/,+1d' pubspec.yaml
+          flutter build apk --release --flavor normal --target-platform android-arm64
+          shopt -s nullglob
+          files=(build/app/outputs/flutter-apk/*normal*release*.apk)
+          test "${#files[@]}" = 1
+          cp "${files[0]}" "$RUNNER_TEMP/out/compiled.apk"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: android
